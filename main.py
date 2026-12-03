@@ -164,22 +164,25 @@ def health() -> dict[str, str]:
 
 @app.get("/providers")
 def list_providers() -> dict[str, Any]:
-    providers = _get_providers()
-    return {
-        name: (
-            {"status": "error", "detail": inst["error"]}
-            if isinstance(inst, dict)
-            else {
-                "status": "ready",
-                "class": type(inst).__name__,
-                "methods": [
-                    m for m in ("search", "get_manga_info", "get_chapters", "get_chapter_images")
-                    if hasattr(inst, m)
-                ],
-            }
-        )
-        for name, inst in providers.items()
-    }
+    """Inspect plugins without starting a browser/client for each one."""
+    result: dict[str, Any] = {}
+    for _, name, is_pkg in pkgutil.iter_modules([str(PROVIDERS_DIR)]):
+        if is_pkg or name.startswith("_") or name == "mock":
+            continue
+        try:
+            module = importlib.import_module(f"providers.{name}")
+            classes = [cls for _, cls in inspect.getmembers(module, inspect.isclass)
+                       if cls.__module__ == module.__name__ and hasattr(cls, "search")]
+            if classes:
+                cls = classes[0]
+                result[name] = {
+                    "status": "ready", "class": cls.__name__,
+                    "methods": [m for m in ("search", "get_manga_info", "get_chapters", "get_chapter_images")
+                                if callable(getattr(cls, m, None))],
+                }
+        except Exception:
+            result[name] = {"status": "error", "detail": "Provider unavailable"}
+    return result
 
 
 @app.get("/providers/{provider_name}/search")
@@ -187,15 +190,8 @@ def search_manga(
     provider_name: str,
     q: str = Query(..., min_length=1, description="Search query"),
 ) -> dict[str, Any]:
-    providers = _get_providers()
-    provider = providers.get(provider_name)
-    if provider is None or isinstance(provider, dict):
-        raise HTTPException(status_code=404, detail=f"Provider '{provider_name}' not found")
-    if not hasattr(provider, "search"):
-        raise HTTPException(status_code=501, detail="Provider does not implement search()")
-
-    results = provider.search(q)
-    return {"provider": provider_name, "query": q, "results": _serialize_item(results)}
+    return {"provider": provider_name, "query": q,
+            "results": _read_provider(provider_name, "search", q, validate_id=False)}
 
 
 @app.get("/providers/{provider_name}/manga")
@@ -203,15 +199,7 @@ def manga_info(
     provider_name: str,
     manga_id: str = Query(..., min_length=1, description="Manga ID or URL"),
 ) -> dict[str, Any]:
-    providers = _get_providers()
-    provider = providers.get(provider_name)
-    if provider is None or isinstance(provider, dict):
-        raise HTTPException(status_code=404, detail=f"Provider '{provider_name}' not found")
-    if not hasattr(provider, "get_manga_info"):
-        raise HTTPException(status_code=501, detail="Provider does not implement get_manga_info()")
-
-    info = provider.get_manga_info(manga_id)
-    return {"provider": provider_name, "manga": _serialize_item(info)}
+    return {"provider": provider_name, "manga": _read_provider(provider_name, "get_manga_info", manga_id)}
 
 
 @app.get("/providers/{provider_name}/chapters")
@@ -219,15 +207,26 @@ def list_chapters(
     provider_name: str,
     manga_id: str = Query(..., min_length=1, description="Manga ID or URL"),
 ) -> dict[str, Any]:
-    providers = _get_providers()
-    provider = providers.get(provider_name)
-    if provider is None or isinstance(provider, dict):
-        raise HTTPException(status_code=404, detail=f"Provider '{provider_name}' not found")
-    if not hasattr(provider, "get_chapters"):
-        raise HTTPException(status_code=501, detail="Provider does not implement get_chapters()")
+    return {"provider": provider_name, "chapters": _read_provider(provider_name, "get_chapters", manga_id)}
 
-    chapters = provider.get_chapters(manga_id)
-    return {"provider": provider_name, "chapters": _serialize_item(chapters)}
+
+def _read_provider(provider_name: str, method_name: str, value: str, validate_id: bool = True) -> Any:
+    """One request uses one provider, and always releases its HTTP client."""
+    provider = _image_provider(provider_name)
+    try:
+        if validate_id:
+            _validate_chapter_id(provider, value)
+        method = getattr(provider, method_name, None)
+        if not callable(method):
+            raise HTTPException(status_code=501, detail="Provider method unavailable")
+        try:
+            return _serialize_item(method(value))
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail="Manga source unavailable") from exc
+    finally:
+        close = getattr(getattr(provider, "session", None), "close", None)
+        if callable(close):
+            close()
 
 
 def _image_provider(provider_name: str) -> Any:
