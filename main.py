@@ -6,6 +6,7 @@ import pkgutil
 import uuid
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse
@@ -113,7 +114,7 @@ def _serialize_item(item: Any) -> Any:
         return item.dict()
     if hasattr(item, "__dataclass_fields__"):
         return {k: _serialize_item(v) for k, v in item.__dict__.items()}
-    if isinstance(item, list):
+    if isinstance(item, (list, tuple)):
         return [_serialize_item(x) for x in item]
     if isinstance(item, dict):
         return {k: _serialize_item(v) for k, v in item.items()}
@@ -227,6 +228,75 @@ def list_chapters(
 
     chapters = provider.get_chapters(manga_id)
     return {"provider": provider_name, "chapters": _serialize_item(chapters)}
+
+
+def _image_provider(provider_name: str) -> Any:
+    """Load only the requested plugin; don't open clients for every source."""
+    available = {
+        name for _, name, is_pkg in pkgutil.iter_modules([str(PROVIDERS_DIR)])
+        if not is_pkg and not name.startswith("_") and name != "mock"
+    }
+    if provider_name not in available:
+        raise HTTPException(status_code=404, detail="Provider not found")
+    try:
+        module = importlib.import_module(f"providers.{provider_name}")
+        provider = _instantiate_provider(module, _load_config())
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Provider unavailable") from exc
+    if provider is None:
+        raise HTTPException(status_code=503, detail="Provider unavailable")
+    return provider
+
+
+def _validate_chapter_id(provider: Any, chapter_id: str) -> None:
+    """Do not let this public endpoint fetch caller-supplied foreign URLs."""
+    if chapter_id != chapter_id.strip() or any(ord(c) < 32 for c in chapter_id):
+        raise HTTPException(status_code=422, detail="Invalid chapter ID")
+    if "\\" in chapter_id or chapter_id.startswith("//"):
+        raise HTTPException(status_code=422, detail="Invalid chapter ID")
+    try:
+        url = urlsplit(chapter_id)
+        if not url.scheme:
+            return  # Native provider IDs and relative paths are valid.
+        base = urlsplit(str(getattr(provider, "base_url", "")))
+        host = url.hostname or ""
+        base_host = base.hostname or ""
+        if (
+            url.scheme != "https"
+            or not base_host
+            or not (host == base_host or host.endswith("." + base_host))
+            or url.username is not None
+            or url.password is not None
+            or url.port not in (None, 443)
+        ):
+            raise HTTPException(status_code=422, detail="Chapter URL must belong to the provider")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Invalid chapter URL") from exc
+
+
+@app.get("/providers/{provider_name}/images")
+def chapter_images(
+    provider_name: str,
+    chapter_id: str = Query(..., min_length=1, max_length=2000, description="chapter_id returned by /chapters"),
+) -> dict[str, Any]:
+    provider = _image_provider(provider_name)
+    try:
+        _validate_chapter_id(provider, chapter_id)
+        method = getattr(provider, "get_chapter_images", None)
+        if not callable(method):
+            raise HTTPException(status_code=501, detail="Provider does not implement get_chapter_images()")
+        try:
+            images = method(chapter_id)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail="Source could not load chapter images") from exc
+        if not isinstance(images, list) or not all(isinstance(url, str) for url in images):
+            raise HTTPException(status_code=502, detail="Source returned invalid chapter images")
+        return {"provider": provider_name, "chapter_id": chapter_id, "images": images}
+    finally:
+        session = getattr(provider, "session", None)
+        close = getattr(session, "close", None)
+        if callable(close):
+            close()
 
 
 @app.post("/downloads", status_code=202)
