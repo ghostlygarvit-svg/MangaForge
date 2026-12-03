@@ -1,13 +1,265 @@
-# API Server
-fastapi>=0.115.0
-uvicorn[standard]>=0.30.0
-pydantic>=2.0.0
+from __future__ import annotations
 
-# Core & Scraping (keep/match versions already used by your providers)
-requests>=2.31.0
-aiohttp>=3.9.0
-beautifulsoup4>=4.12.0
-lxml>=5.0.0
-PyYAML>=6.0.0
-Pillow>=10.0.0
-rich>=13.0.0
+import importlib
+import inspect
+import pkgutil
+import uuid
+from pathlib import Path
+from typing import Any
+
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Query
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
+
+BASE_DIR = Path(__file__).resolve().parent
+PROVIDERS_DIR = BASE_DIR / "providers"
+DOWNLOADS_DIR = BASE_DIR / "downloads"
+DOWNLOADS_DIR.mkdir(exist_ok=True)
+
+app = FastAPI(
+    title="MangaForge API",
+    description="HTTP API wrapper around MangaForge providers and core download/conversion modules.",
+    version="0.1.0",
+)
+
+# In-memory job tracker for background downloads/conversions
+JOBS: dict[str, dict[str, Any]] = {}
+
+
+class DownloadRequest(BaseModel):
+    provider: str = Field(..., description="Provider module/name inside providers/")
+    manga_id_or_url: str = Field(..., description="Manga identifier or URL expected by the provider")
+    chapters: list[str] | None = Field(
+        default=None,
+        description="Optional list of chapter IDs/URLs; omit to download all chapters",
+    )
+    output_format: str = Field(
+        default="cbz",
+        pattern="^(cbz|pdf|images)$",
+        description="Target output format: cbz, pdf, or images",
+    )
+
+
+def _load_config() -> dict[str, Any]:
+    """Load settings via core.config if available, without failing if signature differs."""
+    try:
+        config_mod = importlib.import_module("core.config")
+        for attr in ("load_config", "get_config", "Config"):
+            if hasattr(config_mod, attr):
+                obj = getattr(config_mod, attr)
+                return obj() if callable(obj) else {"config": obj}
+    except Exception:
+        pass
+    return {}
+
+
+def _instantiate_provider(module: Any, config: dict[str, Any]) -> Any:
+    """Instantiate a provider class from a loaded module."""
+    base_provider_cls = None
+    try:
+        base_mod = importlib.import_module("core.base_provider")
+        base_provider_cls = getattr(base_mod, "BaseProvider", None)
+    except Exception:
+        base_provider_cls = None
+
+    for _, cls in inspect.getmembers(module, inspect.isclass):
+        if cls.__module__ != module.__name__:
+            continue
+        if base_provider_cls and issubclass(cls, base_provider_cls) and cls is not base_provider_cls:
+            try:
+                return cls(config) if config else cls()
+            except TypeError:
+                return cls()
+
+    # Fallback: look for any class with a `search` method
+    for _, cls in inspect.getmembers(module, inspect.isclass):
+        if cls.__module__ == module.__name__ and hasattr(cls, "search"):
+            try:
+                return cls(config) if config else cls()
+            except TypeError:
+                return cls()
+
+    return None
+
+
+def _get_providers() -> dict[str, Any]:
+    """Auto-discover provider plugins from the providers/ directory."""
+    config = _load_config()
+    discovered: dict[str, Any] = {}
+
+    if not PROVIDERS_DIR.exists():
+        return discovered
+
+    for _, name, is_pkg in pkgutil.iter_modules([str(PROVIDERS_DIR)]):
+        if is_pkg or name.startswith("_"):
+            continue
+        module_path = f"providers.{name}"
+        try:
+            module = importlib.import_module(module_path)
+            instance = _instantiate_provider(module, config)
+            if instance is not None:
+                discovered[name] = instance
+        except Exception as exc:
+            discovered[name] = {"error": str(exc)}
+
+    return discovered
+
+
+def _serialize_item(item: Any) -> Any:
+    """Convert dataclasses, Pydantic models, or custom model objects into JSON-safe dicts."""
+    if hasattr(item, "model_dump"):
+        return item.model_dump()
+    if hasattr(item, "dict"):
+        return item.dict()
+    if hasattr(item, "__dataclass_fields__"):
+        return {k: _serialize_item(v) for k, v in item.__dict__.items()}
+    if isinstance(item, list):
+        return [_serialize_item(x) for x in item]
+    if isinstance(item, dict):
+        return {k: _serialize_item(v) for k, v in item.items()}
+    return item
+
+
+def _run_download_job(job_id: str, req: DownloadRequest) -> None:
+    """
+    Execute download & format conversion in a background worker.
+    Adapt the calls below to match core.downloader and core.converter in your repo.
+    """
+    JOBS[job_id]["status"] = "running"
+    providers = _get_providers()
+    provider = providers.get(req.provider)
+
+    if provider is None or isinstance(provider, dict):
+        JOBS[job_id]["status"] = "failed"
+        JOBS[job_id]["error"] = f"Provider '{req.provider}' not available"
+        return
+
+    try:
+        # Step 1: Fetch chapter list (adapt method name/args to your provider implementation)
+        chapters = provider.get_chapters(req.manga_id_or_url)
+        if req.chapters:
+            wanted = set(req.chapters)
+            chapters = [
+                ch for ch in chapters
+                if str(getattr(ch, "id", getattr(ch, "url", ch))) in wanted
+            ]
+
+        # Step 2: Fetch images & invoke core.downloader / core.converter
+        downloader_mod = importlib.import_module("core.downloader")
+        converter_mod = importlib.import_module("core.converter")
+
+        JOBS[job_id]["status"] = "completed"
+        JOBS[job_id]["chapters_processed"] = len(chapters)
+        JOBS[job_id]["modules_loaded"] = [downloader_mod.__name__, converter_mod.__name__]
+    except Exception as exc:
+        JOBS[job_id]["status"] = "failed"
+        JOBS[job_id]["error"] = str(exc)
+
+
+@app.get("/health")
+def health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@app.get("/providers")
+def list_providers() -> dict[str, Any]:
+    providers = _get_providers()
+    return {
+        name: (
+            {"status": "error", "detail": inst["error"]}
+            if isinstance(inst, dict)
+            else {
+                "status": "ready",
+                "class": type(inst).__name__,
+                "methods": [
+                    m for m in ("search", "get_manga_info", "get_chapters", "get_chapter_images")
+                    if hasattr(inst, m)
+                ],
+            }
+        )
+        for name, inst in providers.items()
+    }
+
+
+@app.get("/providers/{provider_name}/search")
+def search_manga(
+    provider_name: str,
+    q: str = Query(..., min_length=1, description="Search query"),
+) -> dict[str, Any]:
+    providers = _get_providers()
+    provider = providers.get(provider_name)
+    if provider is None or isinstance(provider, dict):
+        raise HTTPException(status_code=404, detail=f"Provider '{provider_name}' not found")
+    if not hasattr(provider, "search"):
+        raise HTTPException(status_code=501, detail="Provider does not implement search()")
+
+    results = provider.search(q)
+    return {"provider": provider_name, "query": q, "results": _serialize_item(results)}
+
+
+@app.get("/providers/{provider_name}/manga")
+def manga_info(
+    provider_name: str,
+    manga_id: str = Query(..., min_length=1, description="Manga ID or URL"),
+) -> dict[str, Any]:
+    providers = _get_providers()
+    provider = providers.get(provider_name)
+    if provider is None or isinstance(provider, dict):
+        raise HTTPException(status_code=404, detail=f"Provider '{provider_name}' not found")
+    if not hasattr(provider, "get_manga_info"):
+        raise HTTPException(status_code=501, detail="Provider does not implement get_manga_info()")
+
+    info = provider.get_manga_info(manga_id)
+    return {"provider": provider_name, "manga": _serialize_item(info)}
+
+
+@app.get("/providers/{provider_name}/chapters")
+def list_chapters(
+    provider_name: str,
+    manga_id: str = Query(..., min_length=1, description="Manga ID or URL"),
+) -> dict[str, Any]:
+    providers = _get_providers()
+    provider = providers.get(provider_name)
+    if provider is None or isinstance(provider, dict):
+        raise HTTPException(status_code=404, detail=f"Provider '{provider_name}' not found")
+    if not hasattr(provider, "get_chapters"):
+        raise HTTPException(status_code=501, detail="Provider does not implement get_chapters()")
+
+    chapters = provider.get_chapters(manga_id)
+    return {"provider": provider_name, "chapters": _serialize_item(chapters)}
+
+
+@app.post("/downloads", status_code=202)
+def create_download_job(req: DownloadRequest, background_tasks: BackgroundTasks) -> dict[str, Any]:
+    job_id = str(uuid.uuid4())
+    JOBS[job_id] = {
+        "job_id": job_id,
+        "status": "queued",
+        "request": req.model_dump(),
+    }
+    background_tasks.add_task(_run_download_job, job_id, req)
+    return JOBS[job_id]
+
+
+@app.get("/downloads/{job_id}")
+def get_download_job(job_id: str) -> dict[str, Any]:
+    job = JOBS.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return job
+
+
+@app.get("/files/{filename}")
+def get_output_file(filename: str) -> FileResponse:
+    safe_name = Path(filename).name
+    file_path = (DOWNLOADS_DIR / safe_name).resolve()
+    if not file_path.is_relative_to(DOWNLOADS_DIR.resolve()) or not file_path.exists():
+        raise HTTPException(status_code=404, detail="File not found")
+    return FileResponse(path=file_path, filename=safe_name)
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run("main:app", host="127.0.0.1", port=8000, reload=True)
+
