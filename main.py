@@ -528,12 +528,15 @@ def _norm(s: str) -> str:
 
 
 def _person_forms(s: str) -> set[str]:
-    parts = [p for p in _norm(s).split(" ") if p]
-    if not parts:
-        return set()
-    if len(parts) > 4:
-        return {"".join(parts)}
-    return {"".join(p) for p in permutations(parts)}
+    # Compare native translations separately, including catalogue-backed pen
+    # names; never infer arbitrary aliases from similar Latin spellings.
+    translations = [n for n in re.findall(r"\(([^)]*)\)", s) if any(ord(c) > 127 for c in n)]
+    forms: set[str] = set()
+    for name in [re.sub(r"\([^)]*\)", " ", s), *translations]:
+        parts = [p for p in _norm(name).replace("hyun", "hyeon").split(" ") if p]
+        if parts:
+            forms.update({"".join(parts)} if len(parts) > 4 else {"".join(p) for p in permutations(parts)})
+    return forms
 
 
 def _same_person(a: str, b: str) -> bool:
@@ -580,7 +583,8 @@ def _matches(req: ResolveRequest, src: dict[str, Any]) -> bool:
     if req.year is not None and src["year"] is not None and req.year != src["year"]:
         return False
     supplied = [n for n in src["creators"] if _norm(n)]
-    if any(not any(_same_person(n, c) for c in req.creators) for n in supplied):
+    known_creators = [*req.creators, *req.original_creators]
+    if any(not any(_same_person(n, c) for c in known_creators) for n in supplied):
         return False
     distinctive = any(
         any(_same_person(n, c) for c in req.creators) and not any(_same_person(n, o) for o in req.original_creators)
