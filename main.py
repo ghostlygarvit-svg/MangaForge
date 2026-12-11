@@ -327,8 +327,162 @@ def get_output_file(filename: str) -> FileResponse:
     return FileResponse(path=file_path, filename=safe_name)
 
 
+# ---------------------------------------------------------------------------
+# Edition-verified resolver: one request searches several providers in
+# parallel, checks each candidate's year/creators against the catalogue entry
+# and returns the chapter list of the first verified match. Lets callers on
+# short serverless timeouts (Netlify ~10s) avoid many round-trips.
+# ---------------------------------------------------------------------------
+import re
+import time
+import unicodedata
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
+from itertools import permutations
+
+RESOLVE_DEFAULT_PROVIDERS = ["weebcentral", "mangakatana", "mangakakalot", "mangapill"]
+
+
+class ResolveRequest(BaseModel):
+    titles: list[str] = Field(..., min_length=1, max_length=8)
+    year: int | None = None
+    creators: list[str] = Field(default_factory=list, max_length=20)
+    original_creators: list[str] = Field(default_factory=list, max_length=20)
+    providers: list[str] | None = Field(default=None, max_length=10)
+    budget_seconds: float = Field(default=8.0, ge=2.0, le=25.0)
+
+
+def _norm(s: str) -> str:
+    s = unicodedata.normalize("NFKD", s).lower()
+    return re.sub(r"[^\w]+|_", " ", s).strip()
+
+
+def _person_forms(s: str) -> set[str]:
+    parts = [p for p in _norm(s).split(" ") if p]
+    if not parts:
+        return set()
+    if len(parts) > 4:
+        return {"".join(parts)}
+    return {"".join(p) for p in permutations(parts)}
+
+
+def _same_person(a: str, b: str) -> bool:
+    return bool(_person_forms(a) & _person_forms(b))
+
+
+def _title_candidate(title: str, titles: list[str]) -> bool:
+    base = _norm(re.sub(r"\s+\d{4}\s*$", "", re.sub(r"\s*\([^)]*\)\s*$", "", title)))
+    full = _norm(title)
+    return bool(base) and any(_norm(t) in (base, full) for t in titles)
+
+
+def _is_volume(title: str) -> bool:
+    return bool(re.search(r"\((?:volumes?|vol\.?)\)\s*$", title, re.I))
+
+
+def _names(v: Any) -> list[str]:
+    if isinstance(v, (list, tuple)):
+        return [n for x in v for n in _names(x)]
+    if isinstance(v, str):
+        return [x.strip() for x in re.split(r"[,;]", v) if x.strip()]
+    if isinstance(v, dict) and isinstance(v.get("name"), str):
+        return _names(v["name"])
+    return []
+
+
+def _source_identity(info: Any, title: str) -> dict[str, Any]:
+    info = info if isinstance(info, dict) else {}
+    raw_year = str(info.get("year") or info.get("release_year") or info.get("released") or "")
+    m = re.search(r"\b((?:19|20)\d{2})\b", raw_year)
+    return {
+        "titles": [title, *_names(info.get("title")), *_names(info.get("alternative_titles"))],
+        "year": int(m.group(1)) if m else None,
+        "creators": [*_names(info.get("authors")), *_names(info.get("author")),
+                     *_names(info.get("artists")), *_names(info.get("artist"))],
+    }
+
+
+def _matches(req: ResolveRequest, src: dict[str, Any]) -> bool:
+    if not any(_title_candidate(t, req.titles) for t in src["titles"]):
+        return False
+    if any(_is_volume(t) for t in src["titles"]) and not any(_is_volume(t) for t in req.titles):
+        return False
+    if req.year is not None and src["year"] is not None and req.year != src["year"]:
+        return False
+    supplied = [n for n in src["creators"] if _norm(n)]
+    if any(not any(_same_person(n, c) for c in req.creators) for n in supplied):
+        return False
+    distinctive = any(
+        any(_same_person(n, c) for c in req.creators) and not any(_same_person(n, o) for o in req.original_creators)
+        for n in supplied
+    )
+    return distinctive or (req.year is not None and src["year"] == req.year)
+
+
+def _resolve_one(name: str, req: ResolveRequest, deadline: float) -> dict[str, Any] | None:
+    provider = _image_provider(name)
+    try:
+        for query in dict.fromkeys(t for t in req.titles if re.search(r"[a-z0-9]", t, re.I)):
+            if time.monotonic() > deadline:
+                return None
+            raw = _serialize_item(provider.search(query))
+            hits = raw[0] if isinstance(raw, (list, tuple)) and raw and isinstance(raw[0], list) else raw
+            for hit in hits or []:
+                if time.monotonic() > deadline:
+                    return None
+                title, manga_id = str(hit.get("title", "")), str(hit.get("manga_id", ""))
+                if not manga_id or not _title_candidate(title, req.titles):
+                    continue
+                info = _serialize_item(provider.get_manga_info(manga_id))
+                if not _matches(req, _source_identity(info, title)):
+                    continue
+                chapters = _serialize_item(provider.get_chapters(manga_id))
+                if chapters:
+                    return {"provider": name, "manga_id": manga_id, "title": title,
+                            "manga": info, "chapters": chapters}
+        return None
+    finally:
+        close = getattr(getattr(provider, "session", None), "close", None)
+        if callable(close):
+            close()
+
+
+@app.post("/resolve")
+def resolve_manga(req: ResolveRequest) -> dict[str, Any]:
+    """Return the first provider whose listing is verified to be this edition."""
+    order = req.providers or RESOLVE_DEFAULT_PROVIDERS
+    deadline = time.monotonic() + req.budget_seconds
+    pool = ThreadPoolExecutor(max_workers=len(order))
+    futures = {pool.submit(_resolve_one, n, req, deadline): n for n in order}
+    results: dict[str, Any] = {}
+    errors: list[str] = []
+    try:
+        pending = set(futures)
+        while pending and time.monotonic() < deadline:
+            done, pending = wait(pending, timeout=max(0.0, deadline - time.monotonic()), return_when=FIRST_COMPLETED)
+            for f in done:
+                try:
+                    results[futures[f]] = f.result()
+                except Exception:
+                    errors.append(futures[f])
+            # Respect priority: return the best-ranked finished hit once nothing
+            # ranked above it is still running.
+            for n in order:
+                if n in results and results[n]:
+                    return {"match": results[n], "errors": errors}
+                if n not in results and n not in errors:
+                    break
+        return {"match": None, "errors": errors, "timed_out": bool(pending)}
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
+@app.get("/ping")
+def ping() -> dict[str, str]:
+    """Cheap keep-alive target."""
+    return {"status": "awake"}
+
+
 if __name__ == "__main__":
     import uvicorn
 
     uvicorn.run("main:app", host="127.0.0.1", port=8000, reload=True)
-
