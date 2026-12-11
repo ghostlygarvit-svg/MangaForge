@@ -1,3 +1,5 @@
+
+
 from __future__ import annotations
 
 import importlib
@@ -20,7 +22,7 @@ DOWNLOADS_DIR.mkdir(exist_ok=True)
 app = FastAPI(
     title="MangaForge API",
     description="HTTP API wrapper around MangaForge providers and core download/conversion modules.",
-    version="0.1.0",
+    version="0.2.0",
 )
 
 # In-memory job tracker for background downloads/conversions
@@ -165,23 +167,12 @@ def health() -> dict[str, str]:
 @app.get("/providers")
 def list_providers() -> dict[str, Any]:
     """Inspect plugins without starting a browser/client for each one."""
-    result: dict[str, Any] = {}
+    result: dict[str, Any] = {name: {"status": "ready", "class": "HttpProvider", "methods": ["search", "get_manga_info", "get_chapters", "get_chapter_images"]} for name in HTTP_ORIGINS}
     for _, name, is_pkg in pkgutil.iter_modules([str(PROVIDERS_DIR)]):
-        if is_pkg or name.startswith("_") or name == "mock":
+        if is_pkg or name.startswith("_") or name == "mock" or name in HTTP_ORIGINS:
             continue
-        try:
-            module = importlib.import_module(f"providers.{name}")
-            classes = [cls for _, cls in inspect.getmembers(module, inspect.isclass)
-                       if cls.__module__ == module.__name__ and hasattr(cls, "search")]
-            if classes:
-                cls = classes[0]
-                result[name] = {
-                    "status": "ready", "class": cls.__name__,
-                    "methods": [m for m in ("search", "get_manga_info", "get_chapters", "get_chapter_images")
-                                if callable(getattr(cls, m, None))],
-                }
-        except Exception:
-            result[name] = {"status": "error", "detail": "Provider unavailable"}
+        # Discovery must not import browser plugins; load them only on demand.
+        result[name] = {"status": "ready", "methods": ["search", "get_manga_info", "get_chapters", "get_chapter_images"]}
     return result
 
 
@@ -231,6 +222,8 @@ def _read_provider(provider_name: str, method_name: str, value: str, validate_id
 
 def _image_provider(provider_name: str) -> Any:
     """Load only the requested plugin; don't open clients for every source."""
+    if provider_name in HTTP_ORIGINS:
+        return HttpProvider(provider_name)
     available = {
         name for _, name, is_pkg in pkgutil.iter_modules([str(PROVIDERS_DIR)])
         if not is_pkg and not name.startswith("_") and name != "mock"
@@ -339,6 +332,184 @@ import unicodedata
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from itertools import permutations
 
+# Lightweight website providers: no Selenium, Chrome or plugin initialization.
+import httpx
+from bs4 import BeautifulSoup
+from urllib.parse import urljoin, quote, urlencode
+
+HTTP_ORIGINS = {
+    "weebcentral": "https://weebcentral.com",
+    "mangakatana": "https://mangakatana.com",
+    "mangakakalot": "https://www.mangakakalot.gg",
+    "mangapill": "https://mangapill.com",
+}
+
+
+class HttpProvider:
+    def __init__(self, name: str, deadline: float | None = None):
+        self.name = name
+        self.base_url = HTTP_ORIGINS[name]
+        self.deadline = deadline or (time.monotonic() + 8)
+        self.session = httpx.Client(headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36", "Referer": self.base_url + "/"}, follow_redirects=False)
+        self.pages: dict[str, BeautifulSoup] = {}
+
+    def _get(self, path: str, headers: dict | None = None) -> httpx.Response:
+        target = urljoin(self.base_url + "/", path)
+        for _ in range(4):
+            u = urlsplit(target)
+            if u.scheme != "https" or u.hostname != urlsplit(self.base_url).hostname or u.username or u.password or u.port not in (None, 443):
+                raise ValueError("Source URL must stay on its configured origin")
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Provider deadline exceeded")
+            response = self.session.get(target, headers=headers, timeout=min(2.5, remaining))
+            if response.is_redirect:
+                target = urljoin(target, response.headers.get("location", ""))
+                continue
+            response.raise_for_status()
+            if len(response.content) > 8 * 1024 * 1024:
+                raise ValueError("Source response too large")
+            return response
+        raise ValueError("Too many redirects")
+
+    def _soup(self, path: str) -> BeautifulSoup:
+        if path not in self.pages:
+            self.pages[path] = BeautifulSoup(self._get(path).text, "html.parser")
+        return self.pages[path]
+
+    def _path(self, value: str, chapter: bool = False) -> str:
+        if not value or ".." in value or "\\" in value or value.startswith("//") or any(ord(c) < 32 for c in value):
+            raise ValueError("Invalid source ID")
+        if value.startswith("https://") or value.startswith("/"):
+            return value
+        if self.name == "weebcentral":
+            return ("/chapters/" if chapter else "/series/") + quote(value, safe="")
+        return "/manga/" + value
+
+    def search(self, query: str):
+        if self.name == "weebcentral":
+            path = "/search/data?" + urlencode({"text": query, "sort": "Best Match", "order": "Descending", "official": "Any", "anime": "Any", "adult": "Any", "display_mode": "Full Display"})
+            selector = 'a.line-clamp-1[href*="/series/"]'
+        elif self.name == "mangakatana":
+            path = "/?" + urlencode({"search": query, "search_by": "book_name"})
+            selector = "h3.title a"
+        elif self.name == "mangakakalot":
+            path = "/search/story/" + re.sub(r"[^a-z0-9]+", "_", query.lower()).strip("_")
+            selector = "h3.story_name a"
+        else:
+            path = "/search?" + urlencode({"q": query})
+            selector = 'a[href^="/manga/"]'
+        response = self._get(path)
+        soup = BeautifulSoup(response.text, "html.parser")
+        if self.name == "mangakatana" and urlsplit(str(response.url)).path.startswith("/manga/"):
+            heading = soup.select_one("h1.heading")
+            if heading:
+                direct = str(response.url)
+                self.pages[direct] = soup
+                return [{"manga_id": direct, "title": heading.get_text(" ", strip=True)}], False
+        if not response.content:
+            raise ValueError("Source returned an empty response")
+        results, seen = [], set()
+        for a in soup.select(selector):
+            href = str(a.get("href", ""))
+            title = a.get_text(" ", strip=True)
+            if not title or href in seen:
+                continue
+            seen.add(href)
+            results.append({"manga_id": urljoin(self.base_url, href), "title": title})
+        # MangaKatana can redirect a single search result straight to its detail page.
+        if not results and self.name == "mangakatana":
+            canonical = soup.select_one('link[rel="canonical"]')
+            heading = soup.select_one("h1.heading")
+            if canonical and heading:
+                results.append({"manga_id": str(canonical.get("href", "")), "title": heading.get_text(" ", strip=True)})
+        return results, False
+
+    def get_manga_info(self, manga_id: str):
+        soup = self._soup(self._path(manga_id))
+        heading = soup.select_one("h1")
+        creators, year = [], None
+        for row in soup.select("li, tr"):
+            text = row.get_text(" ", strip=True)
+            if re.match(r"^(?:Author\(s\)|Artist\(s\)|Authors?|Artists?)\s*[:/]", text, re.I):
+                names = [a.get_text(" ", strip=True) for a in row.select("a")]
+                if not names:
+                    names = re.split(r"[,;]", re.sub(r"^.*?:\s*", "", text))
+                creators.extend(n.strip() for n in names if n.strip())
+            if re.match(r"^(?:Year|Released|Release Year)\s*:", text, re.I):
+                match = re.search(r"\b((?:19|20)\d{2})\b", text)
+                if match:
+                    year = int(match.group(1))
+        # MangaPill places the explicit Year label in a compact div.
+        if year is None:
+            for label in soup.find_all(["div", "strong", "span"]):
+                if label.get_text(" ", strip=True).rstrip(":") == "Year":
+                    parent = label.parent
+                    match = re.search(r"\b((?:19|20)\d{2})\b", parent.get_text(" ", strip=True)) if parent else None
+                    if match:
+                        year = int(match.group(1))
+                        break
+        return {"title": heading.get_text(" ", strip=True) if heading else "", "authors": list(dict.fromkeys(creators)), "year": year}
+
+    def get_chapters(self, manga_id: str):
+        path = self._path(manga_id)
+        if self.name == "weebcentral":
+            series = urlsplit(urljoin(self.base_url, path)).path.split("/")[2]
+            soup = self._soup("/series/" + series + "/full-chapter-list")
+            links = soup.select('a[href*="/chapters/"]')
+        elif self.name == "mangakakalot":
+            slug = urlsplit(urljoin(self.base_url, path)).path.split("/")[2]
+            data = self._get("/api/manga/" + slug + "/chapters?limit=-1", {"Accept": "application/json"}).json()
+            rows = data.get("data", {}).get("chapters", [])
+            return [{"chapter_id": self.base_url + "/manga/" + slug + "/" + row["chapter_slug"], "chapter_number": self._number(row.get("chapter_name", "")), "title": row.get("chapter_name", row["chapter_slug"])} for row in reversed(rows) if re.fullmatch(r"[\w-]+", row.get("chapter_slug", ""))]
+        else:
+            soup = self._soup(path)
+            links = soup.select("div.chapter a" if self.name == "mangakatana" else '#chapters a[href*="/chapters/"]')
+        chapters, seen = [], set()
+        for a in links:
+            href = urljoin(self.base_url, str(a.get("href", "")))
+            if href in seen:
+                continue
+            seen.add(href)
+            text = a.get_text(" ", strip=True)
+            # WeebCentral appends last-read timestamps to its chapter anchors.
+            text = re.split(r"\s+Last Read", text)[0]
+            chapters.append({"chapter_id": href, "chapter_number": self._number(text), "title": text})
+        return list(reversed(chapters))
+
+    @staticmethod
+    def _number(text: str) -> str:
+        match = re.search(r"(?:Chapter\s*|^)(\d+(?:\.\d+)?)", text, re.I)
+        return match.group(1) if match else text
+
+    def get_chapter_images(self, chapter_id: str):
+        path = self._path(chapter_id, chapter=True)
+        if self.name == "weebcentral":
+            chapter = urlsplit(urljoin(self.base_url, path)).path.split("/")[2]
+            html = self._get("/chapters/" + chapter + "/images?is_prev=False&current_page=1&reading_style=long_strip", {"HX-Request": "true"}).text
+            soup = BeautifulSoup(html, "html.parser")
+            links = [str(i.get("src", "")) for i in soup.select("img[src]")]
+        elif self.name == "mangakatana":
+            html = self._get(path).text
+            links = []
+            for array in re.finditer(r"var\s+\w+\s*=\s*\[([\s\S]*?)\];", html):
+                candidates = re.findall(r"['\"](https://[^'\"]+)['\"]", array.group(1))
+                if len(candidates) > 1:
+                    links = candidates
+                    break
+        else:
+            soup = self._soup(path)
+            selector = ".container-chapter-reader img" if self.name == "mangakakalot" else "img.js-page"
+            links = [str(i.get("data-src") or i.get("src") or "") for i in soup.select(selector)]
+        return list(dict.fromkeys(u for u in links if u.startswith("https://")))
+
+
+# A shared bounded pool avoids abandoned per-request pools accumulating on Render.
+RESOLVE_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="manga-http")
+import threading
+RESOLVE_SLOTS = threading.BoundedSemaphore(2)
+
+
 RESOLVE_DEFAULT_PROVIDERS = ["weebcentral", "mangakatana", "mangakakalot", "mangapill"]
 
 
@@ -419,16 +590,16 @@ def _matches(req: ResolveRequest, src: dict[str, Any]) -> bool:
 
 
 def _resolve_one(name: str, req: ResolveRequest, deadline: float) -> dict[str, Any] | None:
-    provider = _image_provider(name)
+    provider = HttpProvider(name, deadline)
     try:
         for query in dict.fromkeys(t for t in req.titles if re.search(r"[a-z0-9]", t, re.I)):
             if time.monotonic() > deadline:
-                return None
+                raise TimeoutError("Provider deadline exceeded")
             raw = _serialize_item(provider.search(query))
             hits = raw[0] if isinstance(raw, (list, tuple)) and raw and isinstance(raw[0], list) else raw
             for hit in hits or []:
                 if time.monotonic() > deadline:
-                    return None
+                    raise TimeoutError("Provider deadline exceeded")
                 title, manga_id = str(hit.get("title", "")), str(hit.get("manga_id", ""))
                 if not manga_id or not _title_candidate(title, req.titles):
                     continue
@@ -448,32 +619,39 @@ def _resolve_one(name: str, req: ResolveRequest, deadline: float) -> dict[str, A
 
 @app.post("/resolve")
 def resolve_manga(req: ResolveRequest) -> dict[str, Any]:
-    """Return the first provider whose listing is verified to be this edition."""
-    order = req.providers or RESOLVE_DEFAULT_PROVIDERS
+    """Return only edition-verified chapters; report incomplete searches honestly."""
+    order = list(dict.fromkeys(req.providers or RESOLVE_DEFAULT_PROVIDERS))
+    if any(name not in HTTP_ORIGINS for name in order):
+        raise HTTPException(status_code=422, detail="Unsupported resolver provider")
+    if not RESOLVE_SLOTS.acquire(blocking=False):
+        raise HTTPException(status_code=503, detail="Chapter resolver busy; retry shortly")
     deadline = time.monotonic() + req.budget_seconds
-    pool = ThreadPoolExecutor(max_workers=len(order))
-    futures = {pool.submit(_resolve_one, n, req, deadline): n for n in order}
-    results: dict[str, Any] = {}
-    errors: list[str] = []
+    futures = {}
     try:
+        futures = {RESOLVE_POOL.submit(_resolve_one, n, req, deadline): n for n in order}
+        results, errors = {}, []
         pending = set(futures)
         while pending and time.monotonic() < deadline:
             done, pending = wait(pending, timeout=max(0.0, deadline - time.monotonic()), return_when=FIRST_COMPLETED)
-            for f in done:
+            for future in done:
                 try:
-                    results[futures[f]] = f.result()
+                    results[futures[future]] = future.result()
                 except Exception:
-                    errors.append(futures[f])
-            # Respect priority: return the best-ranked finished hit once nothing
-            # ranked above it is still running.
-            for n in order:
-                if n in results and results[n]:
-                    return {"match": results[n], "errors": errors}
-                if n not in results and n not in errors:
+                    errors.append(futures[future])
+            for name in order:
+                if results.get(name):
+                    return {"match": results[name], "errors": errors, "timed_out": False}
+                if name not in results and name not in errors:
                     break
+        # A slow higher-priority provider must not discard an already verified hit.
+        for name in order:
+            if results.get(name):
+                return {"match": results[name], "errors": errors, "timed_out": bool(pending)}
         return {"match": None, "errors": errors, "timed_out": bool(pending)}
     finally:
-        pool.shutdown(wait=False, cancel_futures=True)
+        for future in futures:
+            future.cancel()
+        RESOLVE_SLOTS.release()
 
 
 @app.get("/ping")
@@ -485,4 +663,6 @@ def ping() -> dict[str, str]:
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run("main:app", host="127.0.0.1", port=8000, reload=True)
+    import os
+    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", "8000")))
+
